@@ -114,6 +114,10 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
 .seg.full { display: flex; }
 .seg.full button { flex: 1; }
 
+.step-btn {
+  flex: none; width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--surface2); font-size: 20px; line-height: 1; padding: 0;
+}
 .btn {
   border: 1px solid var(--line); background: var(--surface2);
   border-radius: 12px; padding: 10px 14px; font-weight: 500;

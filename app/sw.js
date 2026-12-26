@@ -1,5 +1,5 @@
 /* Service worker: gör appen installerbar och offline-kapabel. */
-const VERSION = 'v1';
+const VERSION = 'v2';
 const SHELL = `shell-${VERSION}`;
 const RUNTIME = 'runtime-fonts';
 const ASSETS = [
@@ -36,13 +36,13 @@ self.addEventListener('fetch', (e) => {
 
   if (url.origin !== location.origin) return;
 
-  // Egna filer: nätverk först (så uppdateringar syns direkt), cache som reserv offline
-  e.respondWith(
-    fetch(req)
-      .then((res) => {
-        if (res.ok) { const copy = res.clone(); caches.open(SHELL).then((c) => c.put(req, copy)); }
-        return res;
-      })
-      .catch(() => caches.match(req, { ignoreSearch: true }).then((r) => r || caches.match('index.html'))),
-  );
+  // Egna filer: visa direkt från cache, hämta ny version i bakgrunden (syns vid nästa start)
+  e.respondWith(caches.open(SHELL).then(async (cache) => {
+    const hit = await cache.match(req, { ignoreSearch: true });
+    const net = fetch(req)
+      .then((res) => { if (res.ok) cache.put(req, res.clone()); return res; })
+      .catch(() => hit || cache.match('index.html'));
+    if (hit) { e.waitUntil(net.catch(() => {})); return hit; }
+    return net;
+  }));
 });

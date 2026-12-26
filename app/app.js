@@ -45,7 +45,7 @@ const defaultState = () => ({
 });
 
 let state = defaultState();
-const assets = new Map(); // id -> { img, dataUrl }
+const assets = new Map(); // id -> { img, blob, url }
 let selectedId = null;
 let currentTab = 'bg';
 const ui = { axisLock: 'none', snap: true, guides: true };
@@ -146,7 +146,7 @@ function scheduleSave() {
   saveTimer = setTimeout(async () => {
     try {
       const a = {};
-      usedAssetIds().forEach((id) => { const x = assets.get(id); if (x) a[id] = x.dataUrl; });
+      usedAssetIds().forEach((id) => { const x = assets.get(id); if (x) a[id] = x.blob; });
       await idbSet('project', { state, assets: a });
     } catch (e) { console.warn('Kunde inte spara', e); }
   }, 600);
@@ -171,23 +171,19 @@ function loadImage(src) {
     img.src = src;
   });
 }
-async function addAsset(dataUrl, id = uid()) {
-  const img = await loadImage(dataUrl);
-  assets.set(id, { img, dataUrl });
+/** Lägger till en bild (Blob, eller gammal data-URL från tidigare version) och returnerar id. */
+async function addAsset(src, id = uid()) {
+  const blob = typeof src === 'string' ? await (await fetch(src)).blob() : src;
+  const url = URL.createObjectURL(blob);
+  const img = await loadImage(url);
+  assets.set(id, { img, blob, url });
   return id;
-}
-function readFile(file) {
-  return new Promise((res, rej) => {
-    const r = new FileReader();
-    r.onload = () => res(r.result);
-    r.onerror = rej;
-    r.readAsDataURL(file);
-  });
 }
 /** Läser in en fil, krymper extremt stora bilder (behåller transparens) och returnerar asset-id. */
 async function importImageFile(file, maxDim = 4096) {
-  let url = await readFile(file);
-  const img = await loadImage(url);
+  const tmp = URL.createObjectURL(file);
+  const img = await loadImage(tmp).finally(() => setTimeout(() => URL.revokeObjectURL(tmp), 0));
+  let blob = file;
   const m = Math.max(img.naturalWidth, img.naturalHeight);
   if (m > maxDim) {
     const s = maxDim / m;
@@ -195,10 +191,10 @@ async function importImageFile(file, maxDim = 4096) {
     c.width = Math.round(img.naturalWidth * s);
     c.height = Math.round(img.naturalHeight * s);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    url = c.toDataURL('image/webp', 0.92);
-    if (!url.startsWith('data:image/webp')) url = c.toDataURL('image/png');
+    blob = await new Promise((res) => c.toBlob(res, 'image/webp', 0.92));
+    if (!blob || blob.type !== 'image/webp') blob = await new Promise((res) => c.toBlob(res, 'image/png'));
   }
-  return addAsset(url);
+  return addAsset(blob);
 }
 
 // ---------------------------------------------------------------- typsnitt
@@ -271,10 +267,13 @@ function itemSize(item) {
   ctx.font = fontString(item, item.size);
   if ('letterSpacing' in ctx) ctx.letterSpacing = `${item.letterSpacing || 0}px`;
   const lines = textLines(item);
-  const w = Math.max(...lines.map((l) => ctx.measureText(l).width), item.size * 0.3);
+  const ls = item.type === 'text' ? item.letterSpacing || 0 : 0;
+  // canvas lägger teckenavståndet även efter sista tecknet – räkna bort det
+  const widths = lines.map((l) => Math.max(0, ctx.measureText(l).width - (l.length ? ls : 0)));
+  const w = Math.max(...widths, item.size * 0.3);
   ctx.restore();
   const lh = item.size * (item.type === 'text' ? item.lineHeight : 1.15);
-  return { w, h: lines.length * lh, lh, lines };
+  return { w, h: lines.length * lh, lh, lines, widths };
 }
 
 // ---------------------------------------------------------------- rendering
@@ -350,7 +349,7 @@ function drawItem(c, item) {
       c.drawImage(a.img, -w / 2, -h / 2, w, h);
     }
   } else {
-    const { w, h, lh, lines } = itemSize(item);
+    const { w, h, lh, lines, widths } = itemSize(item);
     if (item.type === 'text' && item.boxOn) {
       const p = item.boxPad;
       c.fillStyle = hexA(item.boxColor, item.boxOpacity);
@@ -364,27 +363,41 @@ function drawItem(c, item) {
     if ('letterSpacing' in c) c.letterSpacing = `${item.type === 'text' ? item.letterSpacing || 0 : 0}px`;
     c.textBaseline = 'middle';
     const align = item.type === 'text' && !item.stacked ? item.align : 'center';
-    c.textAlign = align;
-    const ax = align === 'left' ? -w / 2 : align === 'right' ? w / 2 : 0;
+    c.textAlign = 'left';
+    const lx = (i) => (align === 'left' ? -w / 2 : align === 'right' ? w / 2 - widths[i] : -widths[i] / 2);
     const n = lines.length;
     if (item.type === 'text' && item.strokeWidth > 0) {
       c.lineJoin = 'round';
       c.lineWidth = item.strokeWidth * 2;
       c.strokeStyle = item.strokeColor;
       setShadow();
-      lines.forEach((l, i) => c.strokeText(l, ax, (i - (n - 1) / 2) * lh));
+      lines.forEach((l, i) => c.strokeText(l, lx(i), (i - (n - 1) / 2) * lh));
       clearShadow();
     } else {
       setShadow();
     }
     c.fillStyle = item.type === 'text' ? item.color : '#000';
-    lines.forEach((l, i) => c.fillText(l, ax, (i - (n - 1) / 2) * lh));
+    lines.forEach((l, i) => c.fillText(l, lx(i), (i - (n - 1) / 2) * lh));
   }
   c.restore();
 }
 
-function drawScene(c, W, H) {
-  drawBackground(c, W, H);
+const bgCache = { canvas: null, key: '' };
+/** Bakgrunden ritas bara om när den ändras – inte vid varje fingerrörelse. */
+function cachedBackground(W, H) {
+  const a = assets.get(state.bg.assetId);
+  const key = `${W}x${H}|${JSON.stringify(state.bg)}|${state.bg.type === 'image' && a ? a.url : ''}`;
+  if (bgCache.key !== key) {
+    if (!bgCache.canvas) bgCache.canvas = document.createElement('canvas');
+    bgCache.canvas.width = W; bgCache.canvas.height = H;
+    drawBackground(bgCache.canvas.getContext('2d'), W, H);
+    bgCache.key = key;
+  }
+  return bgCache.canvas;
+}
+function drawScene(c, W, H, useCache = false) {
+  if (useCache) c.drawImage(cachedBackground(W, H), 0, 0);
+  else drawBackground(c, W, H);
   state.items.forEach((it) => drawItem(c, it));
 }
 
@@ -464,7 +477,7 @@ function render() {
   requestAnimationFrame(() => {
     rafPending = false;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    drawScene(ctx, state.width, state.height);
+    drawScene(ctx, state.width, state.height, true);
     drawOverlay();
   });
 }
@@ -634,7 +647,7 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 window.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, textarea, select')) return;
+  if (e.target.closest('input, textarea, select, button')) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
   else if ((e.key === 'Delete' || e.key === 'Backspace') && selected()) { deleteItem(selectedId); }
@@ -663,6 +676,30 @@ function rangeCtl(label, obj, key, min, max, step, fmt = (v) => v, onInput) {
   });
   syncers.push(() => { inp.value = obj[key]; out.textContent = fmt(obj[key]); });
   return row(label, inp, out);
+}
+/** Logaritmiskt reglage: små värden får lika stor del av reglaget som stora. −/+ ändrar ca 4 %. */
+function logRangeCtl(label, obj, key, min, max, fmt, round = false, onInput) {
+  const N = 1000;
+  const toPos = (v) => Math.round((Math.log(clamp(v, min, max) / min) / Math.log(max / min)) * N);
+  const fromPos = (t) => { const v = min * Math.pow(max / min, t / N); return round ? Math.round(v) : Math.round(v * 1000) / 1000; };
+  const out = h('output', {}, fmt(obj[key]));
+  const set = (v) => { obj[key] = v; out.textContent = fmt(v); inp.value = toPos(v); onInput && onInput(); render(); };
+  const inp = h('input', {
+    type: 'range', min: 0, max: N, step: 1, value: toPos(obj[key]),
+    oninput: () => set(fromPos(+inp.value)),
+    onchange: () => commit(),
+  });
+  const nudge = (dir) => {
+    let v = obj[key] * (dir > 0 ? 1.04 : 1 / 1.04);
+    if (round) { v = Math.round(v); if (v === obj[key]) v += dir; }
+    set(clamp(round ? v : Math.round(v * 1000) / 1000, min, max)); commit();
+  };
+  syncers.push(() => { inp.value = toPos(obj[key]); out.textContent = fmt(obj[key]); });
+  return row(label,
+    h('button', { class: 'step-btn', 'aria-label': 'Mindre', onclick: () => nudge(-1) }, '−'),
+    inp,
+    h('button', { class: 'step-btn', 'aria-label': 'Större', onclick: () => nudge(1) }, '+'),
+    out);
 }
 function colorCtl(label, obj, key, presets = null, onInput) {
   const inp = h('input', {
@@ -741,7 +778,7 @@ function panelBg() {
       ),
       h('p', { class: 'hint' }, 'Dra i förhandsvisningen för att flytta bilden, nyp med två fingrar för att zooma (när inget objekt är markerat).'),
       segCtl('Anpassa', bg, 'fit', [['cover', 'Fyll'], ['contain', 'Hela bilden']], () => renderPanel()),
-      rangeCtl('Zoom', bg, 'zoom', 0.2, 8, 0.01, (v) => `${Math.round(v * 100)}%`),
+      logRangeCtl('Zoom', bg, 'zoom', 0.2, 8, (v) => `${Math.round(v * 100)}%`),
       rangeCtl('Oskärpa', bg, 'blur', 0, 60, 1, (v) => `${v}px`),
       bg.fit === 'contain' ? colorCtl('Kantfärg', bg, 'color') : null,
     );
@@ -789,7 +826,7 @@ function panelEdit() {
     append(
       h('h3', {}, 'Text'), ta,
       selectCtl('Typsnitt', it, 'font', FONTS, () => ensureFont(it), 'font-select'),
-      rangeCtl('Storlek', it, 'size', 20, 600, 1, (v) => `${v}px`),
+      logRangeCtl('Storlek', it, 'size', 10, 1000, (v) => `${v}px`, true),
       row('Stil',
         segCtl(null, it, 'bold', [[false, 'Normal'], [true, 'Fet']], () => ensureFont(it)),
         segCtl(null, it, 'italic', [[false, 'Rak'], [true, 'Kursiv']], () => ensureFont(it))),
@@ -807,7 +844,7 @@ function panelEdit() {
     );
   } else if (it.type === 'emoji') {
     const inp = h('input', { type: 'text', value: it.text, style: `font-family:${EMOJI_FONT};font-size:22px`, oninput: () => { it.text = inp.value || ' '; render(); }, onchange: () => commit() });
-    append(h('h3', {}, 'Emoji'), row('Tecken', inp), rangeCtl('Storlek', it, 'size', 40, 1200, 1, (v) => `${v}px`));
+    append(h('h3', {}, 'Emoji'), row('Tecken', inp), logRangeCtl('Storlek', it, 'size', 20, 2000, (v) => `${v}px`, true));
   } else {
     append(h('h3', {}, 'Bild'), checkCtl('Spegelvänd', it, 'flipX'));
   }
@@ -817,7 +854,7 @@ function panelEdit() {
     segCtl('Riktning', it, 'rotMode', [['h', '— Vågrät'], ['v', '| Lodrät ↑'], ['v2', '| Lodrät ↓'], ['free', '⟳ Fri']], () => renderPanel()),
     it.type === 'text' ? checkCtl('Staplade tecken', it, 'stacked', refit) : null,
     it.rotMode === 'free' ? rangeCtl('Rotation', it, 'rotation', -180, 180, 1, (v) => `${Math.round(v)}°`) : null,
-    rangeCtl('Skala', it, 'scale', 0.05, 6, 0.01, (v) => `${Math.round(v * 100)}%`),
+    logRangeCtl('Skala', it, 'scale', 0.05, 20, (v) => `${Math.round(v * 100)}%`),
     rangeCtl('Opacitet', it, 'opacity', 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`),
     h('div', { class: 'btn-row' },
       h('button', { class: 'btn', onclick: () => { it.x = state.width / 2; render(); commit(); } }, '⇹ Centrera vågrätt'),
@@ -864,7 +901,7 @@ function panelLayers() {
   }
   const list = h('ul', { class: 'layer-list' });
   [...state.items].reverse().forEach((it) => {
-    const thumb = it.type === 'image' ? h('img', { src: assets.get(it.assetId)?.dataUrl || '', style: 'width:30px;height:30px;object-fit:contain' })
+    const thumb = it.type === 'image' ? h('img', { src: assets.get(it.assetId)?.url || '', style: 'width:30px;height:30px;object-fit:contain' })
       : it.type === 'emoji' ? h('span', { style: `font-family:${EMOJI_FONT}` }, it.text) : h('span', {}, 'T');
     const name = it.type === 'image' ? 'Bild' : it.type === 'emoji' ? 'Emoji' : (it.text || '').split('\n')[0].slice(0, 40) || 'Text';
     list.append(h('li', { class: `${it.id === selectedId ? 'sel' : ''} ${it.hidden ? 'hidden-item' : ''}` },
